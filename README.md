@@ -2,6 +2,20 @@
 
 Pocket Vault is a personal-alpha, local-first password vault for Chromium desktop. It stores logins, cards, secure notes, and developer secrets in an encrypted local repository. There is no account, backend, analytics, or hosted sync service.
 
+## Screenshots
+
+All data shown is made up.
+
+| Vault | Password health |
+| --- | --- |
+| ![Vault with logins, a card and a note](docs/screenshots/vault.png) | ![Reused and weak passwords](docs/screenshots/health.png) |
+| **Edit a login** | **Generator** |
+| ![Editing a login with an authenticator code](docs/screenshots/edit-login.png) | ![Password generator](docs/screenshots/generator.png) |
+| **Settings** | **Small screen** |
+| ![Vault settings](docs/screenshots/settings.png) | <img src="docs/screenshots/mobile.png" alt="Password health on a phone" width="260"> |
+
+Password health looks for reused passwords and applies a few simple rules for weak ones. It runs on your device and does not check for leaked passwords.
+
 ## Run it
 
 ```bash
@@ -35,7 +49,7 @@ CI (`.github/workflows/ci.yml`) runs lint, unit tests, the production build and 
 - A master password derives an Argon2id key using a unique salt.
 - That key wraps a random vault key; changing the master password only needs to rewrap the vault key.
 - Record revisions use XChaCha20-Poly1305 authenticated encryption through libsodium.
-- IndexedDB stores vault contents only as encrypted headers and revisions. It also keeps a link to the chosen sync folder, sync bookkeeping and the last export date, none of which contain vault data. The unlocked vault exists in memory and automatically locks after five minutes of inactivity.
+- IndexedDB stores vault contents only as encrypted headers and revisions. It also keeps a link to the chosen sync folder, sync bookkeeping, the last export date and an optional vault name. These are not encrypted, and the name is visible before unlocking. The unlocked vault exists in memory and automatically locks after five minutes of inactivity.
 - **There is no recovery path.** Losing the master password means losing access to the encrypted data.
 
 ## Sync and backup

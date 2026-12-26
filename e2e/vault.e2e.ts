@@ -144,6 +144,8 @@ test('stores and generates an encrypted authenticator code for a login', async (
   const code = page.locator('.record .totp-code strong')
   await expect(code).toHaveText(/^\d{6}$/)
   await expect(page.locator('.record .totp-code')).toContainText('s left')
+  await expect(page.locator('.record strong', { hasText: 'Example account' })).toBeVisible()
+  expect(await page.locator('.record').evaluate((card) => card.scrollWidth <= card.clientWidth)).toBe(true)
 
   const stored = await page.evaluate(() => new Promise<string>((resolve) => {
     const request = indexedDB.open('pocket-vault')
@@ -363,6 +365,11 @@ test('switches back to the earlier vault after importing another', async ({ brow
   const page = await device(browser)
   await createVault(page)
   await addLogin(page, 'First vault item', 'one')
+  await page.getByRole('button', { name: 'Settings' }).click()
+  await page.getByLabel('Vault name').fill('  Personal  ')
+  await page.getByRole('button', { name: 'Save name' }).click()
+  await expect(page.locator('.content > header')).toContainText('Personal')
+  await page.getByRole('button', { name: 'Vault', exact: true }).click()
   await page.getByRole('button', { name: 'Lock vault' }).click()
   await expect(page.getByLabel('Vault on this device')).toHaveCount(0)
   await importVault(page, file)
@@ -371,6 +378,7 @@ test('switches back to the earlier vault after importing another', async ({ brow
   const picker = page.getByLabel('Vault on this device')
   const current = await picker.inputValue()
   const values = await picker.locator('option').evaluateAll((options) => options.map((option) => (option as HTMLOptionElement).value))
+  await expect(picker.locator('option', { hasText: /^Personal ·/ })).toHaveCount(1)
   await picker.selectOption(values.find((value) => value !== current)!)
   await unlock(page)
   await expect(page.locator('.record')).toHaveText([/First vault item/])
@@ -549,4 +557,22 @@ test('reminds about a backup only when the vault changed and the last export is 
   await page.getByRole('button', { name: 'Vault', exact: true }).click()
   await addLogin(page, 'Bank', 'two')
   await expect(reminder).toContainText('Your last backup was on')
+})
+
+test('finds reused and weak passwords and clears them once changed', async ({ browser }) => {
+  const page = await device(browser)
+  await createVault(page)
+  for (const [title, password] of [['Mail', 'v8#Tq2!mZr6^Lw9@'], ['Shop', 'v8#Tq2!mZr6^Lw9@'], ['Forum', 'hunter2']]) await addLogin(page, title, password)
+  await page.getByRole('button', { name: 'Health' }).click()
+  const reused = page.getByRole('region', { name: 'Reused passwords' }); const weak = page.getByRole('region', { name: 'Weak passwords' })
+  await expect(reused.getByRole('button')).toHaveText([/Mail/, /Shop/])
+  await expect(weak.getByRole('button')).toHaveText([/Forum.*Only 7 characters long/])
+  await expect(page.locator('.health')).not.toContainText('hunter2')
+  for (const [button, password] of [[reused.getByRole('button').first(), 'Kp4&nX9!sQ2^bV7@'], [weak.getByRole('button').first(), 'Rz6%hJ3!wD8^cM5@']] as const) {
+    await button.click()
+    await page.locator('.editor label').filter({ hasText: 'Password' }).locator('input[type=password]').fill(password)
+    await page.getByRole('button', { name: 'Save encrypted revision' }).click()
+  }
+  await expect(page.getByText('Every login has its own password.')).toBeVisible()
+  await expect(page.getByText('No obviously weak passwords found.')).toBeVisible()
 })

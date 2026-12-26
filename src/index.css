@@ -23,3 +23,9 @@
 .totp-code button { padding: .45rem .6rem; font-size: .72rem; }
 
 .backup-reminder { align-items: center; } .backup-reminder span { flex: 1; }
+
+.health { display: grid; gap: 1.4rem; max-width: 730px; } .health p { margin: 0; } .health section { display: grid; gap: .7rem; } .health h2 { margin: 0; font-size: 1.15rem; }
+.health ul { list-style: none; margin: 0; padding: 0; display: grid; gap: .5rem; } .health li button { width: 100%; display: grid; gap: .2rem; text-align: left; background: #111827b8; border: 1px solid #29354a; } .health li button:hover { border-color: #2dd4bf; } .health li span { color: #94a3b8; font-size: .78rem; font-weight: 500; }
+.health-group { display: grid; gap: .5rem; } .health-group > p { color: #fcd34d; font-size: .85rem; }
+.record { flex-wrap: wrap; } .record .totp-code { order: 1; flex-basis: 100%; } .record .totp-code button { margin-left: auto; }
+.sensitive button { white-space: nowrap; }
