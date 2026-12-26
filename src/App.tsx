@@ -1,11 +1,11 @@
 import { ChangeEvent, FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { passphrase, password, type PasswordOptions } from './generator'
 import { Conflicts } from './Conflicts'
-import { activeHeader } from './storage'
+import { activeHeader, localHeaders, setActiveVault } from './storage'
 import { VaultSession } from './vault'
 import { generateTotp } from './totp'
 import { isDuplicateRecord, parseProviderImport } from './providerImport'
-import type { NewVaultRecord, RecordKind, VaultRecord, VaultState } from './types'
+import type { NewVaultRecord, RecordKind, VaultHeader, VaultRecord, VaultState } from './types'
 
 type DirectoryPickerWindow = Window & { showDirectoryPicker?: (options?: { mode?: 'read' | 'readwrite' }) => Promise<FileSystemDirectoryHandle> }
 
@@ -56,13 +56,17 @@ function App() {
   }
   const refresh = () => { if (session) setState(session.getState()) }
   const copy = async (value: string) => {
-    await navigator.clipboard.writeText(value)
-    setNotice('Copied to clipboard. It will be cleared in 30 seconds.')
-    window.setTimeout(async () => {
+    try { await navigator.clipboard.writeText(value) } catch { setNotice('Could not copy to the clipboard.'); return }
+    setNotice('Copied to clipboard. It will be cleared after 30 seconds, or when you next return to this window.')
+    const clear = async () => {
+      // Browsers only allow clipboard access from the focused window.
+      if (!document.hasFocus()) { window.addEventListener('focus', () => { void clear() }, { once: true }); return }
       try {
+        // Compare first so a later copy by the user is never overwritten.
         if (await navigator.clipboard.readText() === value) await navigator.clipboard.writeText('')
-      } catch { /* Clipboard read permission is optional; never overwrite a later user copy. */ }
-    }, 30_000)
+      } catch { setNotice('The clipboard could not be cleared automatically. Copy something else to replace the copied secret.') }
+    }
+    window.setTimeout(() => { void clear() }, 30_000)
   }
   const prepareProviderImport = async (file: File) => {
     if (file.size > 10 * 1024 * 1024) { setNotice('Choose an export file smaller than 10 MB.'); return }
@@ -117,7 +121,7 @@ function App() {
       {screen === 'vault' && <Conflicts records={state.records} onResolve={(id, keep) => { session.resolveConflict(id, keep).then(() => { refresh(); setNotice('Conflict resolved. Sync your folder to share the result.') }).catch((error) => setNotice(error.message)) }} />}
       {screen === 'vault' && <Vault records={state.records} onCopy={copy} onCreate={(kind) => setEditor({ kind })} onEdit={(record) => setEditor({ kind: record.kind, record })} />}
       {screen === 'generator' && <Generator onUse={(value) => { setEditor({ kind: 'login', record: draft('login', { password: value }) }); setScreen('vault') }} onCopy={copy} />}
-      {screen === 'history' && <History state={state} onRestore={async (id) => { await session.restore(id); refresh(); setNotice('A new restoring revision was created.') }} />}
+      {screen === 'history' && <History state={state} onRestore={(id) => { session.restore(id).then(() => { refresh(); setNotice('A new restoring revision was created.') }).catch((error) => setNotice(error.message)) }} />}
       {screen === 'settings' && <Settings onChangePassword={() => setChangingPassword(true)} />}
     </section>
     {importReview && <ImportReviewDialog preview={importReview} onClose={() => setImportReview(null)} onImport={() => importProviderRecords().catch((error) => setNotice(error instanceof Error ? error.message : 'Could not import records.'))} />}
@@ -128,8 +132,11 @@ function App() {
 
 function UnlockScreen({ hasVault, onUnlock, onSetup, onImport }: { hasVault: boolean; onUnlock: (password: string) => Promise<void>; onSetup: (password: string) => Promise<void>; onImport: (file: File, password: string) => Promise<void> }) {
   const [master, setMaster] = useState(''); const [confirm, setConfirm] = useState(''); const [file, setFile] = useState<File>(); const [error, setError] = useState(''); const [busy, setBusy] = useState(false)
+  const [vaults, setVaults] = useState<VaultHeader[]>([]); const [active, setActive] = useState('')
+  useEffect(() => { void Promise.all([localHeaders(), activeHeader()]).then(([all, current]) => { setVaults(all); setActive(current?.vaultId ?? '') }) }, [])
+  const choose = async (vaultId: string) => { await setActiveVault(vaultId); setActive(vaultId); setError('') }
   const submit = async (event: FormEvent) => { event.preventDefault(); setError(''); setBusy(true); try { if (file) await onImport(file, master); else if (hasVault) await onUnlock(master); else { if (master !== confirm) throw new Error('Master passwords do not match.'); await onSetup(master) } } catch (reason) { setError(reason instanceof Error ? reason.message : 'Could not open vault.') } finally { setBusy(false) } }
-  return <main className="unlock"><section className="unlock-card"><div className="brand large"><img src="/vault.svg" /><span>Pocket Vault</span></div><p className="eyebrow">A local-first password vault</p><h1>{file ? 'Import encrypted vault' : hasVault ? 'Unlock your vault' : 'Create your vault'}</h1><p className="muted">Your master password is never stored or sent over the network.</p><form onSubmit={submit}><label>Master password<input autoFocus type="password" autoComplete="current-password" value={master} onChange={(event) => setMaster(event.target.value)} minLength={12} required /></label>{!hasVault && !file && <label>Confirm master password<input type="password" autoComplete="new-password" value={confirm} onChange={(event) => setConfirm(event.target.value)} minLength={12} required /></label>}<button className="primary" disabled={busy}>{busy ? 'Working securely…' : file ? 'Import and unlock' : hasVault ? 'Unlock vault' : 'Create encrypted vault'}</button></form>{error && <p className="error">{error}</p>}<label className="file-button">{hasVault ? 'Import a different encrypted vault' : 'Import an encrypted vault instead'}<input type="file" accept="application/json,.json" onChange={(event: ChangeEvent<HTMLInputElement>) => setFile(event.target.files?.[0])} /></label>{file && <button className="link" onClick={() => setFile(undefined)}>Use {hasVault ? 'local' : 'new'} vault instead</button>} {!hasVault && <p className="warning"><strong>No recovery:</strong> losing this password means losing access to the vault.</p>}</section></main>
+  return <main className="unlock"><section className="unlock-card"><div className="brand large"><img src="/vault.svg" /><span>Pocket Vault</span></div><p className="eyebrow">A local-first password vault</p><h1>{file ? 'Import encrypted vault' : hasVault ? 'Unlock your vault' : 'Create your vault'}</h1><p className="muted">Your master password is never stored or sent over the network.</p><form onSubmit={submit}>{!file && vaults.length > 1 && <label>Vault on this device<select value={active} disabled={busy} onChange={(event) => { void choose(event.target.value) }}>{vaults.map((vault) => <option key={vault.vaultId} value={vault.vaultId}>{vault.vaultId.slice(0, 6)}{vault.updatedAt && ` · password set ${new Date(vault.updatedAt).toLocaleString()}`}</option>)}</select></label>}<label>Master password<input autoFocus type="password" autoComplete="current-password" value={master} onChange={(event) => setMaster(event.target.value)} minLength={12} required /></label>{!hasVault && !file && <label>Confirm master password<input type="password" autoComplete="new-password" value={confirm} onChange={(event) => setConfirm(event.target.value)} minLength={12} required /></label>}<button className="primary" disabled={busy}>{busy ? 'Working securely…' : file ? 'Import and unlock' : hasVault ? 'Unlock vault' : 'Create encrypted vault'}</button></form>{error && <p className="error">{error}</p>}<label className="file-button">{hasVault ? 'Import a different encrypted vault' : 'Import an encrypted vault instead'}<input type="file" accept="application/json,.json" onChange={(event: ChangeEvent<HTMLInputElement>) => setFile(event.target.files?.[0])} /></label>{file && <button className="link" onClick={() => setFile(undefined)}>Use {hasVault ? 'local' : 'new'} vault instead</button>} {!hasVault && <p className="warning"><strong>No recovery:</strong> losing this password means losing access to the vault.</p>}</section></main>
 }
 
 function Vault({ records, onCopy, onCreate, onEdit }: { records: VaultRecord[]; onCopy: (value: string) => void; onCreate: (kind: RecordKind) => void; onEdit: (record: VaultRecord) => void }) {

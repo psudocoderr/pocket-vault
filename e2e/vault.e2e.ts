@@ -315,3 +315,66 @@ test('closes an open item when the vault locks itself', async ({ browser }) => {
   await expect(page.locator('.record', { hasText: 'Bank' })).toBeVisible()
   await expect(page.locator('.editor')).toHaveCount(0)
 })
+
+test('clears a copied password once the window is focused again', async ({ browser }) => {
+  const page = await device(browser)
+  // A stand-in clipboard that, like the real one, refuses access while the window is not focused.
+  await page.evaluate(() => {
+    const fake = window as unknown as { clip: string; focused: boolean }
+    fake.clip = ''; fake.focused = true
+    document.hasFocus = () => fake.focused
+    const guard = () => { if (!fake.focused) throw new DOMException('Document is not focused.', 'NotAllowedError') }
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText: async (value: string) => { guard(); fake.clip = value }, readText: async () => { guard(); return fake.clip } } })
+  })
+  const clip = () => page.evaluate(() => (window as unknown as { clip: string }).clip)
+  await page.clock.install()
+  await createVault(page)
+  await addLogin(page, 'Bank', 'first-password')
+  await page.locator('.record').getByRole('button', { name: 'Copy' }).click()
+  await expect.poll(clip).toBe('first-password')
+  await page.evaluate(() => { (window as unknown as { focused: boolean }).focused = false })
+  await page.clock.fastForward('00:31')
+  expect(await clip()).toBe('first-password')
+  await page.evaluate(() => { (window as unknown as { focused: boolean }).focused = true; window.dispatchEvent(new Event('focus')) })
+  await expect.poll(clip).toBe('')
+})
+
+test('explains why a deletion cannot be restored', async ({ browser }) => {
+  const page = await device(browser)
+  await createVault(page)
+  await addLogin(page, 'Bank', 'first-password')
+  await page.locator('.record', { hasText: 'Bank' }).click()
+  await page.getByRole('button', { name: 'Delete item' }).click()
+  await page.getByRole('button', { name: 'History' }).click()
+  await page.locator('.history article').first().getByRole('button', { name: 'Restore records' }).click()
+  await expect(page.locator('.notice')).toContainText('no restorable records')
+})
+
+test('switches back to the earlier vault after importing another', async ({ browser }) => {
+  const other = await device(browser)
+  await createVault(other)
+  await addLogin(other, 'Other vault item', 'two')
+  const file = await exportVault(other)
+  const page = await device(browser)
+  await createVault(page)
+  await addLogin(page, 'First vault item', 'one')
+  await page.getByRole('button', { name: 'Lock vault' }).click()
+  await expect(page.getByLabel('Vault on this device')).toHaveCount(0)
+  await importVault(page, file)
+  await expect(page.locator('.record')).toHaveText([/Other vault item/])
+  await page.getByRole('button', { name: 'Lock vault' }).click()
+  const picker = page.getByLabel('Vault on this device')
+  const current = await picker.inputValue()
+  const values = await picker.locator('option').evaluateAll((options) => options.map((option) => (option as HTMLOptionElement).value))
+  await picker.selectOption(values.find((value) => value !== current)!)
+  await unlock(page)
+  await expect(page.locator('.record')).toHaveText([/First vault item/])
+})
+
+test('keeps import, sync, and export reachable on a small screen', async ({ browser }) => {
+  const page = await device(browser)
+  await page.setViewportSize({ width: 375, height: 700 })
+  await createVault(page)
+  for (const name of ['Import passwords', 'Sync folder', 'Encrypted export', 'Lock vault']) await expect(page.getByRole('button', { name })).toBeInViewport({ ratio: 1 })
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(375)
+})

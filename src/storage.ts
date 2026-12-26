@@ -17,6 +17,8 @@ export async function activeHeader() {
   const id = await db.meta.get('active-vault')
   return id?.value ? db.headers.get(String(id.value)) : undefined
 }
+export async function localHeaders() { return db.headers.toArray() }
+export async function setActiveVault(vaultId: string) { await db.meta.put({ key: 'active-vault', value: vaultId }) }
 export async function saveHeader(header: VaultHeader) {
   await db.transaction('rw', db.headers, db.meta, async () => {
     await db.headers.put(header)
