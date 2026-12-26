@@ -1,18 +1,22 @@
 import { ChangeEvent, FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { passphrase, password, type PasswordOptions } from './generator'
 import { Conflicts } from './Conflicts'
-import { activeHeader, localHeaders, setActiveVault } from './storage'
+import { activeHeader, getMeta, localHeaders, setActiveVault, setMeta } from './storage'
 import { VaultSession } from './vault'
 import { generateTotp, totpSettings } from './totp'
 import { isDuplicateRecord, parseProviderImport } from './providerImport'
 import type { NewVaultRecord, RecordKind, VaultHeader, VaultRecord, VaultState } from './types'
 
-type DirectoryPickerWindow = Window & { showDirectoryPicker?: (options?: { mode?: 'read' | 'readwrite' }) => Promise<FileSystemDirectoryHandle> }
+type SyncFolder = FileSystemDirectoryHandle & { requestPermission: (options: { mode: 'readwrite' }) => Promise<PermissionState> }
+type DirectoryPickerWindow = Window & { showDirectoryPicker?: (options?: { mode?: 'read' | 'readwrite' }) => Promise<SyncFolder> }
 
 type Screen = 'vault' | 'generator' | 'history' | 'settings'
 const emptyState: VaultState = { records: [], revisions: [], warnings: [] }
 const kinds: RecordKind[] = ['login', 'card', 'note', 'secret']
 const kindName: Record<RecordKind, string> = { login: 'Login', card: 'Payment card', note: 'Secure note', secret: 'Developer secret' }
+const backupReminderDays = 14
+const folderKey = (session: VaultSession) => `sync-folder:${session.getHeader().vaultId}`
+const exportKey = (session: VaultSession) => `last-export:${session.getHeader().vaultId}`
 const initialGenerator: PasswordOptions = { length: 20, lower: true, upper: true, numbers: true, symbols: true }
 
 function App() {
@@ -24,6 +28,10 @@ function App() {
   const [editor, setEditor] = useState<{ kind: RecordKind; record?: VaultRecord } | null>(null)
   const [changingPassword, setChangingPassword] = useState(false)
   const [importReview, setImportReview] = useState<{ fileName: string; provider: string; records: NewVaultRecord[]; duplicates: number; skipped: number } | null>(null)
+  const [syncFolder, setSyncFolder] = useState<SyncFolder>()
+  // undefined while loading, null when this vault was never exported from this device.
+  const [lastExport, setLastExport] = useState<string | null>()
+  const [reminderHidden, setReminderHidden] = useState(false)
   const providerFileInput = useRef<HTMLInputElement>(null)
   const inactivity = useRef<number>()
 
@@ -45,6 +53,16 @@ function App() {
     reset()
     return () => { events.forEach((name) => window.removeEventListener(name, reset)); window.clearTimeout(inactivity.current) }
   }, [session, lock])
+
+  useEffect(() => {
+    setSyncFolder(undefined); setLastExport(undefined); setReminderHidden(false)
+    if (!session) return
+    let active = true
+    void Promise.all([getMeta<SyncFolder>(folderKey(session)), getMeta<string>(exportKey(session))]).then(([folder, exported]) => {
+      if (active) { setSyncFolder(folder); setLastExport(exported ?? null) }
+    })
+    return () => { active = false }
+  }, [session])
 
   const unlock = async (masterPassword: string) => {
     const next = await VaultSession.unlock(masterPassword)
@@ -91,12 +109,25 @@ function App() {
     refresh(); setImportReview(null)
     setNotice(`Imported ${count} item${count === 1 ? '' : 's'} as one encrypted revision. Delete the plaintext export file from your device.`)
   }
-  const sync = async () => {
+  const sync = async (chooseFolder = false) => {
     if (!session) return
-    const picker = (window as DirectoryPickerWindow).showDirectoryPicker
-    if (!picker) throw new Error('Folder sync needs Chromium desktop. Use encrypted export/import in this browser.')
-    const directory = await picker({ mode: 'readwrite' })
-    await session.sync(directory); refresh(); setNotice('Encrypted repository synchronized.')
+    let directory = chooseFolder ? undefined : syncFolder
+    if (directory) {
+      // Resolves without a prompt while the browser still remembers the permission.
+      if (await directory.requestPermission({ mode: 'readwrite' }) !== 'granted') throw new Error(`Allow access to “${directory.name}” to sync, or choose another folder in Settings.`)
+    } else {
+      const picker = (window as DirectoryPickerWindow).showDirectoryPicker
+      if (!picker) throw new Error('Folder sync needs Chromium desktop. Use encrypted export/import in this browser.')
+      directory = await picker({ mode: 'readwrite' })
+    }
+    try { await session.sync(directory) } catch (error) {
+      if (directory !== syncFolder || !(error instanceof DOMException) || error.name !== 'NotFoundError') throw error
+      await setMeta(folderKey(session), undefined); setSyncFolder(undefined)
+      throw new Error(`The sync folder “${directory.name}” could not be found. Click Sync folder to choose it again.`)
+    }
+    // Remembered only after a successful sync, so a wrong folder is never kept.
+    await setMeta(folderKey(session), directory); setSyncFolder(directory)
+    refresh(); setNotice(`Encrypted repository synchronized. Folder: “${directory.name}”.`)
   }
   const download = async () => {
     if (!session) return
@@ -104,8 +135,11 @@ function App() {
     const anchor = document.createElement('a')
     anchor.href = URL.createObjectURL(new Blob([content], { type: 'application/json' }))
     anchor.download = 'pocket-vault-export.json'; anchor.click(); URL.revokeObjectURL(anchor.href)
+    const exportedAt = new Date().toISOString()
+    await setMeta(exportKey(session), exportedAt); setLastExport(exportedAt)
     setNotice('Encrypted vault export downloaded.')
   }
+  const backupDue = isBackupDue(state, lastExport)
   if (hasVault === null) return <main className="loading">Opening Pocket Vault…</main>
   if (!session) return <UnlockScreen hasVault={hasVault} onUnlock={unlock} onSetup={setup} onImport={async (file, master) => {
     const next = await VaultSession.importAndUnlock(file, master); setSession(next); setState(next.getState()); setHasVault(true); setNotice('Encrypted vault imported and unlocked.')
@@ -117,12 +151,13 @@ function App() {
     </aside>
     <section className="content"><header><div><p className="eyebrow">Local-first personal alpha</p><h1>{screen === 'vault' ? 'Your vault' : screen === 'generator' ? 'Password generator' : screen === 'history' ? 'Encrypted history' : 'Vault settings'}</h1></div><div className="status">● Encrypted locally</div></header>
       {notice && <div className="notice"><span>{notice}</span><button onClick={() => setNotice('')}>×</button></div>}
+      {backupDue && !reminderHidden && <div className="warning backup-reminder" role="status"><span>{lastExport ? `Your last backup was on ${new Date(lastExport).toLocaleDateString()}, and the vault has changed since.` : 'This vault has never been exported from this device.'} Pocket Vault has no recovery service.</span><button className="copy" onClick={() => download().catch((error) => setNotice(error.message))}>Export now</button><button className="copy" onClick={() => setReminderHidden(true)}>Later</button></div>}
       {state.warnings.map((warning) => <div className="warning" key={warning}>{warning}</div>)}
       {screen === 'vault' && <Conflicts records={state.records} onResolve={(id, keep) => { session.resolveConflict(id, keep).then(() => { refresh(); setNotice('Conflict resolved. Sync your folder to share the result.') }).catch((error) => setNotice(error.message)) }} />}
       {screen === 'vault' && <Vault records={state.records} onCopy={copy} onCreate={(kind) => setEditor({ kind })} onEdit={(record) => setEditor({ kind: record.kind, record })} />}
       {screen === 'generator' && <Generator onUse={(value) => { setEditor({ kind: 'login', record: draft('login', { password: value }) }); setScreen('vault') }} onCopy={copy} />}
       {screen === 'history' && <History state={state} onRestore={(id) => { session.restore(id).then(() => { refresh(); setNotice('A new restoring revision was created.') }).catch((error) => setNotice(error.message)) }} />}
-      {screen === 'settings' && <Settings onChangePassword={() => setChangingPassword(true)} />}
+      {screen === 'settings' && <Settings folderName={syncFolder?.name} lastExport={lastExport} onChooseFolder={() => { sync(true).catch((error) => setNotice(error.message)) }} onChangePassword={() => setChangingPassword(true)} />}
     </section>
     {importReview && <ImportReviewDialog preview={importReview} onClose={() => setImportReview(null)} onImport={() => importProviderRecords().catch((error) => setNotice(error instanceof Error ? error.message : 'Could not import records.'))} />}
     {editor && <RecordEditor editor={editor} onClose={() => setEditor(null)} onSave={async (record) => { await session.upsert(record); refresh(); setEditor(null); setNotice('Encrypted revision saved locally.') }} onDelete={editor.record?.id ? async () => { if (!window.confirm(`Delete “${editor.record!.title}”? Its encrypted history will remain available for restoration.`)) return; await session.remove(editor.record!.id); refresh(); setEditor(null); setNotice('Record deleted. Its earlier encrypted revisions remain in history.') } : undefined} onCopy={copy} />}
@@ -155,8 +190,8 @@ function Generator({ onUse, onCopy }: { onUse: (value: string) => void; onCopy: 
 
 function History({ state, onRestore }: { state: VaultState; onRestore: (id: string) => void }) { return <div className="history">{state.revisions.length ? state.revisions.map((revision) => <article key={revision.id}><div><strong>{new Date(revision.createdAt).toLocaleString()}</strong><span>{revision.changes.length} protected change{revision.changes.length === 1 ? '' : 's'} · {revision.id.slice(0, 8)}</span></div><button onClick={() => onRestore(revision.id)}>Restore records</button></article>) : <div className="empty"><h2>No revisions yet</h2><p>Every edit becomes an encrypted revision and can be restored here.</p></div>}</div> }
 
-function Settings({ onChangePassword }: { onChangePassword: () => void }) {
-  return <div className="settings-card"><h2>Master password</h2><p>Changing it re-encrypts only the vault key. Your records and revision history keep their existing encryption.</p><button className="primary" onClick={onChangePassword}>Change master password</button><h2>Backup reminder</h2><p>Use encrypted export regularly and keep your synchronized folder available. Pocket Vault has no recovery service.</p></div>
+function Settings({ folderName, lastExport, onChooseFolder, onChangePassword }: { folderName?: string; lastExport?: string | null; onChooseFolder: () => void; onChangePassword: () => void }) {
+  return <div className="settings-card"><h2>Master password</h2><p>Changing it re-encrypts only the vault key. Your records and revision history keep their existing encryption.</p><button className="primary" onClick={onChangePassword}>Change master password</button><h2>Sync folder</h2><p>{folderName ? <>This device syncs with <b>{folderName}</b>.</> : 'No folder chosen on this device yet.'}</p><button onClick={onChooseFolder}>{folderName ? 'Choose another folder' : 'Choose folder and sync'}</button><h2>Backup reminder</h2><p>{lastExport ? `Last exported from this device on ${new Date(lastExport).toLocaleString()}.` : 'Never exported from this device.'} You are reminded when the vault has changed and the last export is more than {backupReminderDays} days old. Pocket Vault has no recovery service.</p></div>
 }
 
 function PasswordChangeDialog({ onClose, onChange }: { onClose: () => void; onChange: (current: string, next: string) => Promise<void> }) {
@@ -219,6 +254,13 @@ function RecordEditor({ editor, onClose, onSave, onDelete, onCopy }: { editor: {
   return <div className="modal-backdrop" role="presentation"><form className="editor" onSubmit={submit}><header><div><p className="eyebrow">Encrypted {kindName[editor.kind]}</p><h2>{editor.record?.id ? 'Edit item' : `New ${kindName[editor.kind].toLowerCase()}`}</h2></div><button type="button" className="icon" onClick={onClose}>×</button></header><div className="form-grid"><label>Title<input autoFocus value={form.title} onChange={(event) => set('title', event.target.value)} required /></label>{editor.kind === 'login' && <><label>Website URL<input type="url" value={form.url ?? ''} onChange={(event) => set('url', event.target.value)} /></label><label>Username or email<input value={form.username ?? ''} onChange={(event) => set('username', event.target.value)} /></label>{sensitive('Password', 'password')}<div className="wide"><label>Authenticator setup key (Base32)<div className="sensitive"><input type={reveal ? 'text' : 'password'} autoComplete="off" spellCheck={false} value={form.totpSecret ?? ''} onChange={(event) => set('totpSecret', event.target.value)} placeholder="Optional" /><button type="button" onClick={() => setReveal(!reveal)}>{reveal ? 'Hide' : 'Reveal'}</button></div></label><p className="muted">Stored encrypted with this login. Enter the setup key from your authenticator provider.</p>{form.totpSecret && <TotpCode secret={form.totpSecret} onCopy={onCopy} />}</div></>}{editor.kind === 'card' && <><label>Cardholder<input value={form.holder ?? ''} onChange={(event) => set('holder', event.target.value)} /></label>{sensitive('Card number', 'number')}<label>Expiry<input placeholder="MM/YY" value={form.expiry ?? ''} onChange={(event) => set('expiry', event.target.value)} /></label>{sensitive('CVC', 'cvc')}{sensitive('PIN', 'pin')}</>}{editor.kind === 'secret' && sensitive('Secret value', 'value')}<label>Tags<input placeholder="work, personal" value={tags} onChange={(event) => setTags(event.target.value)} /></label><section className="wide custom-fields"><span>Custom fields</span>{form.customFields.map((field, index) => <div className="custom-row" key={index}><input aria-label="Custom field label" placeholder="Label" value={field.label} onChange={(event) => setForm({ ...form, customFields: form.customFields.map((item, position) => position === index ? { ...item, label: event.target.value } : item) })} /><input aria-label="Custom field value" placeholder="Value" value={field.value} onChange={(event) => setForm({ ...form, customFields: form.customFields.map((item, position) => position === index ? { ...item, value: event.target.value } : item) })} /><button type="button" onClick={() => setForm({ ...form, customFields: form.customFields.filter((_, position) => position !== index) })}>Remove</button></div>)}<button type="button" className="add-field" onClick={() => setForm({ ...form, customFields: [...form.customFields, { label: '', value: '' }] })}>+ Add protected field</button></section><label className="wide">Notes<textarea rows={4} value={form.notes ?? ''} onChange={(event) => set('notes', event.target.value)} /></label></div>{error && <p className="error" role="alert">{error}</p>}<footer>{onDelete && <button type="button" className="danger" disabled={busy} onClick={() => { void run(onDelete) }}>Delete item</button>}<span className="footer-spacer" /><button type="button" onClick={onClose}>Cancel</button><button className="primary" disabled={busy}>Save encrypted revision</button></footer></form></div>
 }
 
+function isBackupDue({ revisions }: VaultState, lastExport: string | null | undefined) {
+  if (lastExport === undefined || !revisions.length) return false
+  // Revisions are sorted newest first. Without any export, count from the first change.
+  if (lastExport && revisions[0].createdAt <= lastExport) return false
+  const since = lastExport ?? revisions[revisions.length - 1].createdAt
+  return Date.now() - Date.parse(since) > backupReminderDays * 86_400_000
+}
 function draft(kind: RecordKind, extra: Partial<VaultRecord> = {}): VaultRecord { return { id: extra.id ?? '', kind, title: '', tags: [], customFields: [], createdAt: extra.createdAt ?? '', updatedAt: '', ...extra } }
 function primary(record: VaultRecord) { return record.kind === 'login' ? record.password : record.kind === 'card' ? record.number : record.kind === 'secret' ? record.value : undefined }
 export default App

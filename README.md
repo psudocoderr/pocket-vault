@@ -35,14 +35,14 @@ CI (`.github/workflows/ci.yml`) runs lint, unit tests, the production build and 
 - A master password derives an Argon2id key using a unique salt.
 - That key wraps a random vault key; changing the master password only needs to rewrap the vault key.
 - Record revisions use XChaCha20-Poly1305 authenticated encryption through libsodium.
-- IndexedDB contains only encrypted headers and revisions. The unlocked vault exists in memory and automatically locks after five minutes of inactivity.
+- IndexedDB stores vault contents only as encrypted headers and revisions. It also keeps a link to the chosen sync folder, sync bookkeeping and the last export date, none of which contain vault data. The unlocked vault exists in memory and automatically locks after five minutes of inactivity.
 - **There is no recovery path.** Losing the master password means losing access to the encrypted data.
 
 ## Sync and backup
 
-Click **Sync folder** in a Chromium desktop browser and select a folder managed by your own cloud-drive client. Pocket Vault writes a small header plus opaque `.pvr` encrypted revision files to that folder. The drive provider sees only ciphertext.
+Click **Sync folder** in a Chromium desktop browser and select a folder managed by your own cloud-drive client. The folder is remembered on this device after the first successful sync; the browser may ask you to allow access again, and Settings lets you choose another one. Pocket Vault writes a small header plus opaque `.pvr` encrypted revision files to that folder. The drive provider sees only ciphertext.
 
-Use **Encrypted export** / import for backups or browsers without folder access. Never edit repository files manually.
+Use **Encrypted export** / import for backups or browsers without folder access. The app reminds you when the vault has changed and the last export from this device is more than 14 days old. Never edit repository files manually.
 
 ### Conflicts and damaged folders
 

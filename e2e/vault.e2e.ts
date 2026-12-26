@@ -466,3 +466,87 @@ test('opens a generated password as a new login', async ({ browser }) => {
   await page.getByRole('button', { name: 'Save encrypted revision' }).click()
   await expect(page.locator('.record')).toHaveText([/Fresh account/])
 })
+
+test('remembers the sync folder across reloads and can switch to another', async ({ browser }) => {
+  const page = await device(browser)
+  await createVault(page)
+  await sync(page)
+  await page.reload()
+  await unlock(page)
+  await page.getByRole('button', { name: 'Settings' }).click()
+  await expect(page.getByText('This device syncs with sync.')).toBeVisible()
+  await page.evaluate(() => { (window as unknown as Picker).showDirectoryPicker = async () => { throw new Error('The picker should not open.') } })
+  await sync(page)
+  await page.evaluate(() => { (window as unknown as Picker).showDirectoryPicker = async () => (await navigator.storage.getDirectory()).getDirectoryHandle('other', { create: true }) })
+  await page.getByRole('button', { name: 'Choose another folder' }).click()
+  await expect(page.getByText('This device syncs with other.')).toBeVisible()
+  expect(Object.keys(await readFolder(page))).toContain('vault.header.json')
+})
+
+test('does not remember a folder that belongs to a different vault', async ({ browser }) => {
+  const page = await device(browser)
+  await createVault(page)
+  const header = JSON.stringify({ ...JSON.parse(await page.evaluate(() => new Promise<string>((resolve) => {
+    const request = indexedDB.open('pocket-vault')
+    request.onsuccess = () => { const all = request.result.transaction('headers').objectStore('headers').getAll(); all.onsuccess = () => resolve(JSON.stringify(all.result[0])) }
+  }))), vaultId: 'someone-else' })
+  await writeFolder(page, { 'vault.header.json': header })
+  await page.getByRole('button', { name: 'Sync folder' }).click()
+  await expect(page.locator('.notice')).toContainText('belongs to a different vault')
+  await page.getByRole('button', { name: 'Settings' }).click()
+  await expect(page.getByText('No folder chosen on this device yet.')).toBeVisible()
+})
+
+test('recovers when the remembered folder is blocked or gone', async ({ browser }) => {
+  const page = await device(browser)
+  await createVault(page)
+  await sync(page)
+  await page.evaluate(() => {
+    const handle = FileSystemHandle.prototype as unknown as { requestPermission: () => Promise<string>; original: () => Promise<string> }
+    handle.original = handle.requestPermission; handle.requestPermission = async () => 'denied'
+  })
+  await page.getByRole('button', { name: 'Sync folder' }).click()
+  await expect(page.locator('.notice')).toContainText('Allow access to “sync”')
+  await page.evaluate(async () => {
+    const handle = FileSystemHandle.prototype as unknown as { requestPermission: () => Promise<string>; original: () => Promise<string> }
+    handle.requestPermission = handle.original
+    await (await navigator.storage.getDirectory()).removeEntry('sync', { recursive: true })
+  })
+  await page.getByRole('button', { name: 'Sync folder' }).click()
+  await expect(page.locator('.notice')).toContainText('could not be found')
+  await sync(page)
+  expect(Object.keys(await readFolder(page))).toContain('vault.header.json')
+})
+
+test('reminds about a backup only when the vault changed and the last export is old', async ({ browser }) => {
+  const page = await device(browser)
+  const start = new Date('2026-01-01T10:00:00Z').getTime()
+  const day = 86_400_000
+  await page.clock.install({ time: start })
+  await createVault(page)
+  await addLogin(page, 'Email', 'one')
+  const reminder = page.locator('.backup-reminder')
+  const reopen = async () => { await page.getByRole('button', { name: 'Lock vault' }).click(); await unlock(page); await expect(page.locator('.record').first()).toBeVisible() }
+  await reopen()
+  await expect(reminder).toHaveCount(0)
+
+  await page.clock.setSystemTime(start + 15 * day)
+  await reopen()
+  await expect(reminder).toContainText('never been exported')
+  await reminder.getByRole('button', { name: 'Later' }).click()
+  await expect(reminder).toHaveCount(0)
+  await reopen()
+  const download = page.waitForEvent('download')
+  await reminder.getByRole('button', { name: 'Export now' }).click()
+  await download
+  await expect(reminder).toHaveCount(0)
+
+  await page.clock.setSystemTime(start + 30 * day)
+  await reopen()
+  await page.getByRole('button', { name: 'Settings' }).click()
+  await expect(page.getByText('Last exported from this device on')).toBeVisible()
+  await expect(reminder).toHaveCount(0)
+  await page.getByRole('button', { name: 'Vault', exact: true }).click()
+  await addLogin(page, 'Bank', 'two')
+  await expect(reminder).toContainText('Your last backup was on')
+})
