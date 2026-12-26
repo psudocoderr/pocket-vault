@@ -1,0 +1,317 @@
+import { expect, test, type Browser, type Page } from '@playwright/test'
+
+const master = 'correct horse battery staple'
+type Files = Record<string, string>
+type Picker = { showDirectoryPicker: () => Promise<FileSystemDirectoryHandle> }
+
+// The native folder picker can't be driven from a test, so "Sync folder" is pointed at a private in-browser folder.
+const fakeFolderPicker = () => {
+  (window as unknown as Picker).showDirectoryPicker = async () => (await navigator.storage.getDirectory()).getDirectoryHandle('sync', { create: true })
+}
+
+async function device(browser: Browser) {
+  const context = await browser.newContext()
+  await context.addInitScript(fakeFolderPicker)
+  const page = await context.newPage()
+  page.on('dialog', (dialog) => dialog.accept())
+  await page.goto('/')
+  return page
+}
+async function createVault(page: Page) {
+  await page.getByLabel('Master password', { exact: true }).fill(master)
+  await page.getByLabel('Confirm master password').fill(master)
+  await page.getByRole('button', { name: 'Create encrypted vault' }).click()
+  await expect(page.getByRole('heading', { name: 'Your vault', exact: true })).toBeVisible()
+}
+async function unlock(page: Page, password = master) {
+  await page.getByLabel('Master password', { exact: true }).fill(password)
+  await page.getByRole('button', { name: 'Unlock vault' }).click()
+}
+async function addLogin(page: Page, title: string, password: string) {
+  const login = page.locator('.menu').getByRole('button', { name: 'Login' })
+  if (!await login.isVisible()) await page.getByText('New item').click()
+  await login.click()
+  await page.getByLabel('Title').fill(title)
+  await page.locator('.editor label').filter({ hasText: 'Password' }).locator('input[type=password]').fill(password)
+  await page.getByRole('button', { name: 'Save encrypted revision' }).click()
+  await expect(page.locator('.record', { hasText: title })).toBeVisible()
+}
+async function rename(page: Page, from: string, to: string) {
+  await page.locator('.record', { hasText: from }).click()
+  await page.getByLabel('Title').fill(to)
+  await page.getByRole('button', { name: 'Save encrypted revision' }).click()
+  await expect(page.locator('.record', { hasText: to })).toBeVisible()
+}
+async function sync(page: Page) {
+  const notice = page.locator('.notice')
+  if (await notice.isVisible()) await notice.getByRole('button').click()
+  await page.getByRole('button', { name: 'Sync folder' }).click()
+  await expect(notice).toContainText('Encrypted repository synchronized.')
+}
+async function exportVault(page: Page) {
+  const download = page.waitForEvent('download')
+  await page.getByRole('button', { name: 'Encrypted export' }).click()
+  return (await download).path()
+}
+async function importVault(page: Page, file: string, password = master) {
+  await page.locator('input[type=file]').setInputFiles(file)
+  await page.getByLabel('Master password', { exact: true }).fill(password)
+  await page.getByRole('button', { name: 'Import and unlock' }).click()
+}
+
+const readFolder = (page: Page) => page.evaluate(async () => {
+  const files: Record<string, string> = {}
+  const walk = async (directory: FileSystemDirectoryHandle, prefix: string) => {
+    for await (const entry of directory.values()) {
+      if (entry.kind === 'file') files[prefix + entry.name] = await (await (entry as FileSystemFileHandle).getFile()).text()
+      else await walk(entry as FileSystemDirectoryHandle, `${prefix}${entry.name}/`)
+    }
+  }
+  await walk(await (window as unknown as Picker).showDirectoryPicker(), '')
+  return files
+})
+const writeFolder = (page: Page, files: Files) => page.evaluate(async (entries) => {
+  const root = await (window as unknown as Picker).showDirectoryPicker()
+  for (const [path, text] of Object.entries(entries)) {
+    const parts = path.split('/')
+    let directory = root
+    for (const part of parts.slice(0, -1)) directory = await directory.getDirectoryHandle(part, { create: true })
+    const writer = await (await directory.getFileHandle(parts[parts.length - 1], { create: true })).createWritable()
+    await writer.write(text); await writer.close()
+  }
+}, files)
+const removeFile = (page: Page, path: string) => page.evaluate(async (target) => {
+  const [directory, name] = target.split('/')
+  const root = await (window as unknown as Picker).showDirectoryPicker()
+  await (await root.getDirectoryHandle(directory)).removeEntry(name)
+}, path)
+/** Stands in for the cloud-drive client: copies one device's folder contents to the other. */
+const cloud = async (from: Page, to: Page) => writeFolder(to, await readFolder(from))
+
+test('imports a Bitwarden JSON export after preview and encrypts its items', async ({ browser }) => {
+  const page = await device(browser)
+  await createVault(page)
+  await page.getByRole('button', { name: 'Import passwords' }).click()
+  const exportData = {
+    folders: [{ id: 'folder-work', name: 'Work' }],
+    items: [
+      { type: 1, name: 'Mail account', folderId: 'folder-work', notes: 'Primary inbox', login: { username: 'person@example.test', password: 'imported-password', uris: [{ uri: 'https://mail.example.test' }], totp: 'otpauth://totp/Mail?secret=JBSWY3DPEHPK3PXP' } },
+      { type: 2, name: 'Recovery notes', notes: 'Keep these offline.' },
+      { type: 4, name: 'Unsupported identity', identity: {} },
+    ],
+  }
+  await page.getByLabel('Choose provider export').setInputFiles({
+    name: 'bitwarden-export.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(exportData)),
+  })
+  await expect(page.getByRole('heading', { name: 'Review Bitwarden JSON import' })).toBeVisible()
+  await expect(page.getByText('2 items ready to import.')).toBeVisible()
+  await expect(page.getByText('1 unsupported or empty row will be skipped.')).toBeVisible()
+  await page.getByRole('button', { name: 'Import 2 items' }).click()
+  await expect(page.locator('.record', { hasText: 'Mail account' })).toBeVisible()
+  await expect(page.locator('.record', { hasText: 'Recovery notes' })).toBeVisible()
+  await expect(page.locator('.record .totp-code strong')).toHaveText(/^\d{6}$/)
+
+  const stored = await page.evaluate(() => new Promise<string>((resolve) => {
+    const request = indexedDB.open('pocket-vault')
+    request.onsuccess = () => {
+      const all = request.result.transaction('revisions').objectStore('revisions').getAll()
+      all.onsuccess = () => resolve(JSON.stringify(all.result))
+    }
+  }))
+  expect(stored).not.toContain('imported-password')
+  expect(stored).not.toContain('JBSWY3DPEHPK3PXP')
+})
+
+test('stores and generates an encrypted authenticator code for a login', async ({ browser }) => {
+  const page = await device(browser)
+  await createVault(page)
+  await page.getByText('New item').click()
+  await page.locator('.menu').getByRole('button', { name: 'Login' }).click()
+  await page.getByLabel('Title').fill('Example account')
+  await page.getByLabel('Authenticator setup key (Base32)').fill('GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ')
+  await page.getByRole('button', { name: 'Save encrypted revision' }).click()
+  const code = page.locator('.record .totp-code strong')
+  await expect(code).toHaveText(/^\d{6}$/)
+  await expect(page.locator('.record .totp-code')).toContainText('s left')
+
+  const stored = await page.evaluate(() => new Promise<string>((resolve) => {
+    const request = indexedDB.open('pocket-vault')
+    request.onsuccess = () => {
+      const all = request.result.transaction('revisions').objectStore('revisions').getAll()
+      all.onsuccess = () => resolve(JSON.stringify(all.result))
+    }
+  }))
+  expect(stored).not.toContain('GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ')
+})
+
+test('creates a vault, rejects a wrong password, and stays encrypted across reloads', async ({ browser }) => {
+  const page = await device(browser)
+  await createVault(page)
+  await addLogin(page, 'Email', 'hunter2-very-secret')
+  await page.getByRole('button', { name: 'Lock vault' }).click()
+  await expect(page.getByRole('heading', { name: 'Unlock your vault' })).toBeVisible()
+  await unlock(page, 'definitely the wrong one')
+  await expect(page.getByText('Incorrect master password')).toBeVisible()
+  await page.reload()
+  await unlock(page)
+  await expect(page.locator('.record', { hasText: 'Email' })).toBeVisible()
+  const stored = await page.evaluate(() => new Promise<string>((resolve) => {
+    const request = indexedDB.open('pocket-vault')
+    request.onsuccess = () => {
+      const all = request.result.transaction('revisions').objectStore('revisions').getAll()
+      all.onsuccess = () => resolve(JSON.stringify(all.result))
+    }
+  }))
+  expect(stored).not.toContain('hunter2')
+  expect(stored).not.toContain('Email')
+})
+
+test('edits, deletes, and restores a record from history', async ({ browser }) => {
+  const page = await device(browser)
+  await createVault(page)
+  await addLogin(page, 'Bank', 'first-password')
+  await rename(page, 'Bank', 'Bank (joint)')
+  await page.locator('.record', { hasText: 'Bank (joint)' }).click()
+  await page.getByRole('button', { name: 'Delete item' }).click()
+  await expect(page.locator('.record')).toHaveCount(0)
+  await page.getByRole('button', { name: 'History' }).click()
+  await expect(page.locator('.history article')).toHaveCount(3)
+  await page.locator('.history article').nth(1).getByRole('button', { name: 'Restore records' }).click()
+  await page.getByRole('button', { name: 'Vault', exact: true }).click()
+  await expect(page.locator('.record', { hasText: 'Bank (joint)' })).toBeVisible()
+})
+
+test('moves a vault to another device through encrypted export and import', async ({ browser }) => {
+  const laptop = await device(browser)
+  await createVault(laptop)
+  await addLogin(laptop, 'Email', 'hunter2-very-secret')
+  const file = await exportVault(laptop)
+  const desktop = await device(browser)
+  await importVault(desktop, file, 'not the right password')
+  await expect(desktop.getByText('Incorrect master password')).toBeVisible()
+  await importVault(desktop, file)
+  await expect(desktop.locator('.record', { hasText: 'Email' })).toBeVisible()
+})
+
+test('locks automatically after five minutes of inactivity', async ({ browser }) => {
+  const page = await device(browser)
+  await page.clock.install()
+  await createVault(page)
+  await page.clock.fastForward('04:50')
+  await expect(page.getByRole('heading', { name: 'Your vault', exact: true })).toBeVisible()
+  await page.clock.fastForward('00:15')
+  await expect(page.getByRole('heading', { name: 'Unlock your vault' })).toBeVisible()
+})
+
+test('surfaces a two-device edit conflict and syncs its resolution', async ({ browser }) => {
+  const laptop = await device(browser)
+  await createVault(laptop)
+  await addLogin(laptop, 'Email', 'hunter2-very-secret')
+  const desktop = await device(browser)
+  await importVault(desktop, await exportVault(laptop))
+  await expect(desktop.locator('.record', { hasText: 'Email' })).toBeVisible()
+
+  await rename(laptop, 'Email', 'Email from laptop')
+  await rename(desktop, 'Email', 'Email from desktop')
+  await sync(laptop); await cloud(laptop, desktop)
+  await sync(desktop); await cloud(desktop, laptop)
+  await sync(laptop)
+
+  for (const page of [laptop, desktop]) {
+    await expect(page.getByRole('region', { name: 'Sync conflicts' })).toContainText('1 sync conflict to resolve')
+    await expect(page.locator('.record')).toHaveCount(2)
+  }
+  await laptop.getByRole('button', { name: 'Keep version B' }).click()
+  await expect(laptop.getByRole('region', { name: 'Sync conflicts' })).toHaveCount(0)
+  await expect(laptop.locator('.record')).toHaveText([/Email from desktop/])
+
+  await sync(laptop); await cloud(laptop, desktop); await sync(desktop)
+  await expect(desktop.getByRole('region', { name: 'Sync conflicts' })).toHaveCount(0)
+  await expect(desktop.locator('.record')).toHaveText([/Email from desktop/])
+})
+
+test('repairs a damaged or rolled-back sync folder from the local copy', async ({ browser }) => {
+  const page = await device(browser)
+  await createVault(page)
+  await addLogin(page, 'Email', 'one')
+  await addLogin(page, 'Bank', 'two')
+  await sync(page)
+  const healthy = await readFolder(page)
+  const [truncated, deleted] = Object.keys(healthy).filter((path) => path.endsWith('.pvr'))
+  await writeFolder(page, { 'vault.header.json': '{"magic":"pocket-va', [truncated]: healthy[truncated].slice(0, 40) })
+  await removeFile(page, deleted)
+
+  await sync(page)
+  await expect(page.locator('.warning')).toContainText([/header in the sync folder was damaged/, /1 damaged revision file was repaired/, /1 revision from the last sync was missing/])
+  expect(await readFolder(page)).toEqual(healthy)
+  await expect(page.locator('.record')).toHaveCount(2)
+})
+
+test('ignores a newer sync-folder header it cannot verify', async ({ browser }) => {
+  const page = await device(browser)
+  await createVault(page)
+  await sync(page)
+  const healthy = await readFolder(page)
+  const forged = { ...JSON.parse(healthy['vault.header.json']), updatedAt: '2099-01-01T00:00:00.000Z', wrappedVaultKey: 'AAAA.AAAA' }
+  await writeFolder(page, { 'vault.header.json': JSON.stringify(forged) })
+  await sync(page)
+  await expect(page.locator('.warning')).toContainText('could not be verified')
+  expect(await readFolder(page)).toEqual(healthy)
+  await page.getByRole('button', { name: 'Lock vault' }).click()
+  await unlock(page)
+  await expect(page.getByRole('heading', { name: 'Your vault', exact: true })).toBeVisible()
+})
+
+test('syncs a master-password change to another device', async ({ browser }) => {
+  const laptop = await device(browser)
+  await createVault(laptop)
+  const desktop = await device(browser)
+  await importVault(desktop, await exportVault(laptop))
+  await expect(desktop.getByRole('heading', { name: 'Your vault', exact: true })).toBeVisible()
+  const next = 'a completely different phrase'
+  await laptop.getByRole('button', { name: 'Settings' }).click()
+  await laptop.getByRole('button', { name: 'Change master password' }).click()
+  await laptop.getByLabel('Current master password').fill(master)
+  await laptop.getByLabel('New master password').fill(next)
+  await laptop.getByLabel('Confirm new password').fill(next)
+  await laptop.getByRole('button', { name: 'Change password', exact: true }).click()
+  await expect(laptop.locator('.notice')).toContainText('Master password changed')
+  await sync(laptop); await cloud(laptop, desktop); await sync(desktop)
+  await expect(desktop.locator('.warning')).toHaveCount(0)
+  await desktop.getByRole('button', { name: 'Lock vault' }).click()
+  await unlock(desktop, next)
+  await expect(desktop.getByRole('heading', { name: 'Your vault', exact: true })).toBeVisible()
+})
+
+test('keeps at least one generator character group selected', async ({ browser }) => {
+  const page = await device(browser)
+  await createVault(page)
+  await page.getByRole('button', { name: 'Generator' }).click()
+  for (const group of ['lowercase', 'uppercase', 'numbers']) await page.getByLabel(`Include ${group}`).uncheck()
+  await expect(page.getByLabel('Include symbols')).toBeDisabled()
+  await expect(page.locator('output')).toHaveText(/^[^A-Za-z0-9]{20}$/)
+})
+
+test('saves several comma-separated tags typed by hand', async ({ browser }) => {
+  const page = await device(browser)
+  await createVault(page)
+  await page.getByText('New item').click()
+  await page.locator('.menu').getByRole('button', { name: 'Login' }).click()
+  await page.getByLabel('Title').fill('Email')
+  await page.getByLabel('Tags').pressSequentially('work, personal')
+  await page.getByRole('button', { name: 'Save encrypted revision' }).click()
+  await expect(page.locator('.record')).toContainText('work, personal')
+})
+
+test('closes an open item when the vault locks itself', async ({ browser }) => {
+  const page = await device(browser)
+  await page.clock.install()
+  await createVault(page)
+  await addLogin(page, 'Bank', 'first-password')
+  await page.locator('.record', { hasText: 'Bank' }).click()
+  await expect(page.locator('.editor')).toBeVisible()
+  await page.clock.fastForward('05:05')
+  await unlock(page)
+  await expect(page.locator('.record', { hasText: 'Bank' })).toBeVisible()
+  await expect(page.locator('.editor')).toHaveCount(0)
+})
