@@ -44,6 +44,20 @@ describe('time-based one-time passwords', () => {
     await expect(generateTotp('GEZD GNBV GY3T QOJQ GEZD GNBV GY3T QOJQ====', 59_000, 8)).resolves.toBe('94287082')
   })
 
+  it('follows the settings in an otpauth link', async () => {
+    // RFC 6238 test vectors for SHA-256 and SHA-512.
+    await expect(generateTotp('otpauth://totp/A?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZA&algorithm=SHA256&digits=8', 59_000)).resolves.toBe('46119246')
+    await expect(generateTotp('otpauth://totp/A?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNA&algorithm=SHA512&digits=8', 59_000)).resolves.toBe('90693936')
+    const secret = 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ'
+    await expect(generateTotp(`otpauth://totp/A?secret=${secret}&period=60`, 119_000)).resolves.toBe('287082')
+  })
+
+  it('refuses authenticator types it cannot generate', async () => {
+    for (const source of ['steam://ABCDEFGH', 'otpauth://hotp/A?secret=GEZDGNBV&counter=1', 'otpauth://totp/A?secret=GEZDGNBV&algorithm=MD5', 'otpauth://totp/A?secret=GEZDGNBV&digits=20']) {
+      await expect(generateTotp(source)).rejects.toThrow('not supported')
+    }
+  })
+
   it('rejects malformed secrets', async () => {
     await expect(generateTotp('not a secret!')).rejects.toThrow('valid Base32')
   })

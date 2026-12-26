@@ -1,3 +1,4 @@
+import { totpSettings } from './totp'
 import type { NewVaultRecord } from './types'
 
 export type ProviderImportResult = { records: NewVaultRecord[]; skipped: number; provider: 'Chrome CSV' | 'Bitwarden JSON' }
@@ -80,9 +81,10 @@ function parseChromeCsv(source: string): ProviderImportResult {
 function mapBitwardenTotp(value: unknown) {
   const source = string(value).trim()
   if (!source) return undefined
-  if (/^otpauth:\/\//i.test(source)) {
-    try { return new URL(source).searchParams.get('secret') || undefined } catch { return undefined }
-  }
+  try {
+    const { secret, digits, period, hash } = totpSettings(source)
+    if (secret && digits === 6 && period === 30 && hash === 'SHA-1') return secret
+  } catch { /* Keep unsupported authenticators as they are instead of losing them. */ }
   return source
 }
 
@@ -115,8 +117,7 @@ function parseBitwardenJson(source: string): ProviderImportResult {
 
     if (item.type === 1) {
       const login = asObject(item.login) ?? {}
-      const uri = asObject(array(login.uris)[0])
-      const url = string(uri?.uri)
+      const [url = '', ...otherUrls] = array(login.uris).map((value) => string(asObject(value)?.uri)).filter(Boolean)
       records.push({
         kind: 'login',
         title: titleOrFallback(item.name, url, index),
@@ -126,7 +127,7 @@ function parseBitwardenJson(source: string): ProviderImportResult {
         totpSecret: mapBitwardenTotp(login.totp),
         notes,
         tags,
-        customFields: fields,
+        customFields: [...otherUrls.map((value, position) => ({ label: `Website ${position + 2}`, value })), ...fields],
       })
       continue
     }

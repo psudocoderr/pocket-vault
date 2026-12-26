@@ -1,5 +1,5 @@
 import { authenticHeader, createVault, open, randomId, rewrapVaultKey, seal, tagHeader, unlockVault } from './crypto'
-import { activeHeader, deviceId, getMeta, revisionsFor, saveDeviceId, saveHeader, saveRevision, setMeta } from './storage'
+import { activeHeader, deviceId, getMeta, headerFor, revisionsFor, saveDeviceId, saveHeader, saveRevision, setMeta } from './storage'
 import type { Change, EncryptedRevision, NewVaultRecord, Revision, VaultHeader, VaultRecord, VaultState } from './types'
 
 const headerFile = 'vault.header.json'
@@ -29,6 +29,7 @@ export class VaultSession {
   private state: VaultState = { records: [], revisions: [], warnings: [] }
   private heads = new Set<string>()
   private revisionById = new Map<string, Revision>()
+  private locked = false
   private constructor(private header: VaultHeader, private vaultKey: Uint8Array, private localDeviceId: string) {}
 
   static async create(masterPassword: string) {
@@ -55,21 +56,32 @@ export class VaultSession {
     const data = parse(await file.text()) as { header?: unknown; revisions?: unknown } | undefined
     if (!data || !validHeader(data.header) || !Array.isArray(data.revisions)) throw new Error(notExport)
     const vaultKey = await unlockVault(data.header, masterPassword)
-    const header = tagHeader(data.header, vaultKey)
+    const imported = tagHeader(data.header, vaultKey)
+    // A backup may predate a master-password change on this device, so the newer header wins.
+    const local = await headerFor(imported.vaultId)
+    if (local?.tag && !authenticHeader(local, vaultKey)) throw new Error('This export does not match the vault with the same ID on this device.')
+    const keepLocal = !!local && (local.updatedAt ?? '') > (imported.updatedAt ?? '')
+    const header = keepLocal ? local : imported
     await saveHeader(header)
-    await Promise.all(data.revisions.filter(validRevision).filter((item) => item.vaultId === header.vaultId).map(saveRevision))
+    // Revisions are immutable: never replace one this device already has.
+    const existing = new Set((await revisionsFor(header.vaultId)).map((item) => item.id))
+    await Promise.all(data.revisions.filter(validRevision).filter((item) => item.vaultId === header.vaultId && !existing.has(item.id)).map(saveRevision))
     const id = (await deviceId()) ?? await randomId()
     await saveDeviceId(id)
     const session = new VaultSession(header, vaultKey, id)
     await session.hydrate()
+    if (keepLocal) session.state.warnings.push('This backup is older than the vault on this device. Its items were merged, and your current master password still applies.')
     return session
   }
   getHeader() { return this.header }
   getState() { return { ...this.state, records: [...this.state.records], revisions: [...this.state.revisions] } }
-  lock() { this.vaultKey.fill(0); this.state = { records: [], revisions: [], warnings: [] }; this.revisionById.clear(); this.heads.clear() }
+  // Locking wipes the key, so work still in progress must stop instead of using the blanked one.
+  private assertUnlocked() { if (this.locked) throw new Error('The vault was locked before this finished.') }
+  lock() { this.locked = true; this.vaultKey.fill(0); this.state = { records: [], revisions: [], warnings: [] }; this.revisionById.clear(); this.heads.clear() }
 
   private async hydrate() {
     const encrypted = await revisionsFor(this.header.vaultId)
+    if (this.locked) return
     const revisions: Revision[] = []
     const warnings: string[] = []
     for (const item of encrypted) {
@@ -121,6 +133,7 @@ export class VaultSession {
   }
   private async commit(changes: Change[]) {
     const revision: Revision = { id: await randomId(), parents: [...this.heads], createdAt: now(), deviceId: this.localDeviceId, changes }
+    this.assertUnlocked()
     const blob = await seal(revision, this.vaultKey, `${this.header.vaultId}:revision:${revision.id}`)
     await saveRevision({ id: revision.id, vaultId: this.header.vaultId, blob })
     await this.hydrate()
@@ -134,6 +147,7 @@ export class VaultSession {
     const last = await getMeta<LastSync>(`last-sync:${vaultId}`)
     const headerHandle = await directory.getFileHandle(headerFile, { create: true })
     const existingText = await (await headerHandle.getFile()).text()
+    this.assertUnlocked()
     const parsedHeader = parse(existingText)
     const remoteHeader = validHeader(parsedHeader) ? parsedHeader : undefined
     if (remoteHeader && remoteHeader.vaultId !== vaultId) throw new Error('The selected folder belongs to a different vault.')
@@ -158,6 +172,7 @@ export class VaultSession {
       if (file.kind !== 'file' || !file.name.endsWith('.pvr')) continue
       const id = file.name.slice(0, -4)
       const envelope = parse(await (await (file as FileSystemFileHandle).getFile()).text())
+      this.assertUnlocked()
       if (!validRevision(envelope) || envelope.id !== id) { damaged.add(id); continue }
       if (envelope.vaultId !== vaultId) continue
       if (!local.has(id)) {

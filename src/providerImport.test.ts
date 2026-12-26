@@ -48,3 +48,18 @@ describe('provider exports', () => {
     expect(isDuplicateRecord({ ...card, number: '5555' }, card)).toBe(false)
   })
 })
+
+describe('Bitwarden details that need special handling', () => {
+  const login = (value: object) => parseProviderImport('export.json', JSON.stringify({ items: [{ type: 1, name: 'Site', login: value }] })).records[0]
+  it('keeps every website of a login', () => {
+    const record = login({ uris: [{ uri: 'https://one.test' }, { uri: 'https://two.test' }, { uri: 'https://three.test' }] })
+    expect(record.url).toBe('https://one.test')
+    expect(record.customFields).toEqual([{ label: 'Website 2', value: 'https://two.test' }, { label: 'Website 3', value: 'https://three.test' }])
+  })
+  it('keeps non-standard authenticator settings and simplifies standard ones', () => {
+    const custom = 'otpauth://totp/Site?secret=GEZDGNBV&digits=8&period=60'
+    expect(login({ totp: custom }).totpSecret).toBe(custom)
+    expect(login({ totp: 'steam://ABCDEFGH' }).totpSecret).toBe('steam://ABCDEFGH')
+    expect(login({ totp: 'otpauth://totp/Site?secret=GEZDGNBV&digits=6&period=30&algorithm=SHA1' }).totpSecret).toBe('GEZDGNBV')
+  })
+})

@@ -59,6 +59,17 @@ async function importVault(page: Page, file: string, password = master) {
   await page.getByRole('button', { name: 'Import and unlock' }).click()
 }
 
+async function changePassword(page: Page, next: string) {
+  await page.getByRole('button', { name: 'Settings' }).click()
+  await page.getByRole('button', { name: 'Change master password' }).click()
+  await page.getByLabel('Current master password').fill(master)
+  await page.getByLabel('New master password').fill(next)
+  await page.getByLabel('Confirm new password').fill(next)
+  await page.getByRole('button', { name: 'Change password', exact: true }).click()
+  await expect(page.locator('.notice')).toContainText('Master password changed')
+  await page.getByRole('button', { name: 'Vault', exact: true }).click()
+}
+
 const readFolder = (page: Page) => page.evaluate(async () => {
   const files: Record<string, string> = {}
   const walk = async (directory: FileSystemDirectoryHandle, prefix: string) => {
@@ -269,13 +280,7 @@ test('syncs a master-password change to another device', async ({ browser }) => 
   await importVault(desktop, await exportVault(laptop))
   await expect(desktop.getByRole('heading', { name: 'Your vault', exact: true })).toBeVisible()
   const next = 'a completely different phrase'
-  await laptop.getByRole('button', { name: 'Settings' }).click()
-  await laptop.getByRole('button', { name: 'Change master password' }).click()
-  await laptop.getByLabel('Current master password').fill(master)
-  await laptop.getByLabel('New master password').fill(next)
-  await laptop.getByLabel('Confirm new password').fill(next)
-  await laptop.getByRole('button', { name: 'Change password', exact: true }).click()
-  await expect(laptop.locator('.notice')).toContainText('Master password changed')
+  await changePassword(laptop, next)
   await sync(laptop); await cloud(laptop, desktop); await sync(desktop)
   await expect(desktop.locator('.warning')).toHaveCount(0)
   await desktop.getByRole('button', { name: 'Lock vault' }).click()
@@ -377,4 +382,87 @@ test('keeps import, sync, and export reachable on a small screen', async ({ brow
   await createVault(page)
   for (const name of ['Import passwords', 'Sync folder', 'Encrypted export', 'Lock vault']) await expect(page.getByRole('button', { name })).toBeInViewport({ ratio: 1 })
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(375)
+})
+
+test('keeps the current master password when an older backup is imported', async ({ browser }) => {
+  const page = await device(browser)
+  await createVault(page)
+  await addLogin(page, 'Bank', 'first-password')
+  const backup = await exportVault(page)
+  const next = 'a completely different phrase'
+  await changePassword(page, next)
+  await page.getByRole('button', { name: 'Lock vault' }).click()
+  await importVault(page, backup)
+  await expect(page.locator('.record', { hasText: 'Bank' })).toBeVisible()
+  await expect(page.locator('.warning')).toContainText('current master password')
+  await page.getByRole('button', { name: 'Lock vault' }).click()
+  await unlock(page, next)
+  await expect(page.locator('.record', { hasText: 'Bank' })).toBeVisible()
+})
+
+test('shows an error and keeps the editor open when saving or deleting fails', async ({ browser }) => {
+  const page = await device(browser)
+  await createVault(page)
+  await addLogin(page, 'Bank', 'first-password')
+  await page.locator('.record', { hasText: 'Bank' }).click()
+  await page.getByLabel('Title').fill('Bank edited')
+  await page.evaluate(() => { IDBObjectStore.prototype.put = () => { throw new DOMException('Storage is full.', 'QuotaExceededError') } })
+  for (const name of ['Save encrypted revision', 'Delete item']) {
+    await page.getByRole('button', { name }).click()
+    await expect(page.locator('.editor .error')).toContainText('Storage is full')
+    await expect(page.getByLabel('Title')).toHaveValue('Bank edited')
+  }
+})
+
+test('never stores an unreadable revision when locked during a save', async ({ browser }) => {
+  const page = await device(browser)
+  await createVault(page)
+  await addLogin(page, 'Bank', 'first-password')
+  await page.locator('.record', { hasText: 'Bank' }).click()
+  await page.evaluate(() => {
+    const button = (text: string) => [...document.querySelectorAll('button')].find((item) => item.textContent === text)!
+    button('Save encrypted revision').click(); button('Lock vault').click()
+  })
+  await unlock(page)
+  await expect(page.locator('.record', { hasText: 'Bank' })).toBeVisible()
+  await expect(page.locator('.warning')).toHaveCount(0)
+})
+
+test('leaves a newer header in the sync folder alone when locked during a sync', async ({ browser }) => {
+  const laptop = await device(browser)
+  await createVault(laptop)
+  const desktop = await device(browser)
+  await importVault(desktop, await exportVault(laptop))
+  await expect(desktop.getByRole('heading', { name: 'Your vault', exact: true })).toBeVisible()
+  const next = 'a completely different phrase'
+  await changePassword(laptop, next)
+  await sync(laptop); await cloud(laptop, desktop)
+  // Hold the first folder read open so the lock lands in the middle of the sync.
+  await desktop.evaluate(() => {
+    const original = FileSystemFileHandle.prototype.getFile
+    const hold = window as unknown as { reading?: boolean; release: () => void }
+    const gate = new Promise<void>((resolve) => { hold.release = resolve })
+    FileSystemFileHandle.prototype.getFile = async function () { hold.reading = true; await gate; return original.call(this) }
+  })
+  await desktop.getByRole('button', { name: 'Sync folder' }).click()
+  await desktop.waitForFunction(() => (window as unknown as { reading?: boolean }).reading)
+  await desktop.getByRole('button', { name: 'Lock vault' }).click()
+  await desktop.evaluate(() => (window as unknown as { release: () => void }).release())
+  await unlock(desktop)
+  await sync(desktop)
+  await desktop.getByRole('button', { name: 'Lock vault' }).click()
+  await unlock(desktop, next)
+  await expect(desktop.getByRole('heading', { name: 'Your vault', exact: true })).toBeVisible()
+})
+
+test('opens a generated password as a new login', async ({ browser }) => {
+  const page = await device(browser)
+  await createVault(page)
+  await page.getByRole('button', { name: 'Generator' }).click()
+  await page.getByRole('button', { name: 'Use in new login' }).click()
+  await expect(page.getByRole('heading', { name: 'New login' })).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Delete item' })).toHaveCount(0)
+  await page.getByLabel('Title').fill('Fresh account')
+  await page.getByRole('button', { name: 'Save encrypted revision' }).click()
+  await expect(page.locator('.record')).toHaveText([/Fresh account/])
 })

@@ -21,15 +21,30 @@ function decodeBase32(secret: string): Uint8Array {
   return new Uint8Array(bytes)
 }
 
-/** Creates an RFC 6238 TOTP code using the interoperable SHA-1, 30-second defaults. */
-export async function generateTotp(secret: string, timestamp = Date.now(), digits = 6, period = 30) {
-  if (![6, 8].includes(digits) || !Number.isInteger(period) || period < 1) {
-    throw new Error('Unsupported authenticator code settings.')
+const hashes: Record<string, string> = { SHA1: 'SHA-1', SHA256: 'SHA-256', SHA512: 'SHA-512' }
+
+/** Reads a plain Base32 setup key (SHA-1, 6 digits, 30 seconds) or an otpauth://totp/ link carrying its own settings. */
+export function totpSettings(source: string) {
+  const value = source.trim()
+  if (!value.includes('://')) return { secret: value, digits: 6, period: 30, hash: 'SHA-1' }
+  const params = new URLSearchParams(value.split('?')[1]?.split('#')[0])
+  const digits = Number(params.get('digits') || 6)
+  const period = Number(params.get('period') || 30)
+  const hash = hashes[(params.get('algorithm') || 'SHA1').toUpperCase().replace('-', '')]
+  if (!/^otpauth:\/\/totp[/?]/i.test(value) || !hash || ![6, 7, 8].includes(digits) || !Number.isInteger(period) || period < 1) {
+    throw new Error('This authenticator type is not supported.')
   }
+  return { secret: params.get('secret') ?? '', digits, period, hash }
+}
+
+/** Creates an RFC 6238 TOTP code. */
+export async function generateTotp(source: string, timestamp = Date.now(), digitsOverride?: number) {
+  const { secret, period, hash, ...settings } = totpSettings(source)
+  const digits = digitsOverride ?? settings.digits
   const decoded = decodeBase32(secret)
   const keyBytes = new ArrayBuffer(decoded.byteLength)
   new Uint8Array(keyBytes).set(decoded)
-  const key = await crypto.subtle.importKey('raw', keyBytes, { name: 'HMAC', hash: 'SHA-1' }, false, ['sign'])
+  const key = await crypto.subtle.importKey('raw', keyBytes, { name: 'HMAC', hash }, false, ['sign'])
   const counter = BigInt(Math.floor(timestamp / 1000 / period))
   const message = new Uint8Array(8)
   new DataView(message.buffer).setBigUint64(0, counter, false)
