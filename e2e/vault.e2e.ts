@@ -20,7 +20,7 @@ async function device(browser: Browser) {
 async function createVault(page: Page) {
   await page.getByLabel('Master password', { exact: true }).fill(master)
   await page.getByLabel('Confirm master password').fill(master)
-  await page.getByRole('button', { name: 'Create encrypted vault' }).click()
+  await page.getByRole('button', { name: 'Create vault' }).click()
   await expect(page.getByRole('heading', { name: 'Your vault', exact: true })).toBeVisible()
 }
 async function unlock(page: Page, password = master) {
@@ -32,26 +32,33 @@ async function addLogin(page: Page, title: string, password: string) {
   if (!await login.isVisible()) await page.getByText('New item').click()
   await login.click()
   await page.getByLabel('Title').fill(title)
-  await page.locator('.editor label').filter({ hasText: 'Password' }).locator('input[type=password]').fill(password)
-  await page.getByRole('button', { name: 'Save encrypted revision' }).click()
+  await page.locator('.editor').getByLabel('Password', { exact: true }).fill(password)
+  await page.getByRole('button', { name: 'Save item' }).click()
   await expect(page.locator('.record', { hasText: title })).toBeVisible()
 }
+async function editItem(page: Page, title: string) {
+  await page.locator('.record', { hasText: title }).locator('.record-main').click()
+  await page.locator('.detail').getByRole('button', { name: 'Edit' }).click()
+}
 async function rename(page: Page, from: string, to: string) {
-  await page.locator('.record', { hasText: from }).click()
+  await editItem(page, from)
   await page.getByLabel('Title').fill(to)
-  await page.getByRole('button', { name: 'Save encrypted revision' }).click()
+  await page.getByRole('button', { name: 'Save item' }).click()
   await expect(page.locator('.record', { hasText: to })).toBeVisible()
 }
 async function sync(page: Page) {
   const notice = page.locator('.notice')
   if (await notice.isVisible()) await notice.getByRole('button').click()
   await page.getByRole('button', { name: 'Sync folder' }).click()
-  await expect(notice).toContainText('Encrypted repository synchronized.')
+  await expect(notice).toContainText('Synced with')
 }
 async function exportVault(page: Page) {
   const download = page.waitForEvent('download')
-  await page.getByRole('button', { name: 'Encrypted export' }).click()
-  return (await download).path()
+  await page.getByRole('button', { name: 'Settings' }).click()
+  await page.getByRole('button', { name: 'Export encrypted backup' }).click()
+  const path = await (await download).path()
+  await page.getByRole('button', { name: 'Vault', exact: true }).click()
+  return path
 }
 async function importVault(page: Page, file: string, password = master) {
   await page.locator('input[type=file]').setInputFiles(file)
@@ -120,7 +127,8 @@ test('imports a Bitwarden JSON export after preview and encrypts its items', asy
   await page.getByRole('button', { name: 'Import 2 items' }).click()
   await expect(page.locator('.record', { hasText: 'Mail account' })).toBeVisible()
   await expect(page.locator('.record', { hasText: 'Recovery notes' })).toBeVisible()
-  await expect(page.locator('.record .totp-code strong')).toHaveText(/^\d{6}$/)
+  await page.locator('.record', { hasText: 'Mail account' }).locator('.record-main').click()
+  await expect(page.locator('.detail .totp-code strong')).toHaveText(/^\d{6}$/)
 
   const stored = await page.evaluate(() => new Promise<string>((resolve) => {
     const request = indexedDB.open('pocket-vault')
@@ -139,11 +147,11 @@ test('stores and generates an encrypted authenticator code for a login', async (
   await page.getByText('New item').click()
   await page.locator('.menu').getByRole('button', { name: 'Login' }).click()
   await page.getByLabel('Title').fill('Example account')
-  await page.getByLabel('Authenticator setup key (Base32)').fill('GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ')
-  await page.getByRole('button', { name: 'Save encrypted revision' }).click()
-  const code = page.locator('.record .totp-code strong')
+  await page.getByLabel('Authenticator setup key').fill('GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ')
+  await page.getByRole('button', { name: 'Save item' }).click()
+  const code = page.locator('.detail .totp-code strong')
   await expect(code).toHaveText(/^\d{6}$/)
-  await expect(page.locator('.record .totp-code')).toContainText('s left')
+  await expect(page.locator('.detail .totp-code')).toContainText('s left')
   await expect(page.locator('.record strong', { hasText: 'Example account' })).toBeVisible()
   expect(await page.locator('.record').evaluate((card) => card.scrollWidth <= card.clientWidth)).toBe(true)
 
@@ -184,12 +192,12 @@ test('edits, deletes, and restores a record from history', async ({ browser }) =
   await createVault(page)
   await addLogin(page, 'Bank', 'first-password')
   await rename(page, 'Bank', 'Bank (joint)')
-  await page.locator('.record', { hasText: 'Bank (joint)' }).click()
+  await editItem(page, 'Bank (joint)')
   await page.getByRole('button', { name: 'Delete item' }).click()
   await expect(page.locator('.record')).toHaveCount(0)
   await page.getByRole('button', { name: 'History' }).click()
-  await expect(page.locator('.history article')).toHaveCount(3)
-  await page.locator('.history article').nth(1).getByRole('button', { name: 'Restore records' }).click()
+  await expect(page.locator('.history li')).toHaveCount(3)
+  await page.locator('.history li').nth(1).getByRole('button', { name: 'Restore this version' }).click()
   await page.getByRole('button', { name: 'Vault', exact: true }).click()
   await expect(page.locator('.record', { hasText: 'Bank (joint)' })).toBeVisible()
 })
@@ -306,7 +314,7 @@ test('saves several comma-separated tags typed by hand', async ({ browser }) => 
   await page.locator('.menu').getByRole('button', { name: 'Login' }).click()
   await page.getByLabel('Title').fill('Email')
   await page.getByLabel('Tags').pressSequentially('work, personal')
-  await page.getByRole('button', { name: 'Save encrypted revision' }).click()
+  await page.getByRole('button', { name: 'Save item' }).click()
   await expect(page.locator('.record')).toContainText('work, personal')
 })
 
@@ -315,7 +323,7 @@ test('closes an open item when the vault locks itself', async ({ browser }) => {
   await page.clock.install()
   await createVault(page)
   await addLogin(page, 'Bank', 'first-password')
-  await page.locator('.record', { hasText: 'Bank' }).click()
+  await editItem(page, 'Bank')
   await expect(page.locator('.editor')).toBeVisible()
   await page.clock.fastForward('05:05')
   await unlock(page)
@@ -346,15 +354,17 @@ test('clears a copied password once the window is focused again', async ({ brows
   await expect.poll(clip).toBe('')
 })
 
-test('explains why a deletion cannot be restored', async ({ browser }) => {
+test('names a deleted item and points to the version to restore', async ({ browser }) => {
   const page = await device(browser)
   await createVault(page)
   await addLogin(page, 'Bank', 'first-password')
-  await page.locator('.record', { hasText: 'Bank' }).click()
+  await editItem(page, 'Bank')
   await page.getByRole('button', { name: 'Delete item' }).click()
   await page.getByRole('button', { name: 'History' }).click()
-  await page.locator('.history article').first().getByRole('button', { name: 'Restore records' }).click()
-  await expect(page.locator('.notice')).toContainText('no restorable records')
+  const deletion = page.locator('.history li').first()
+  await expect(deletion).toContainText('Deleted Bank')
+  await expect(deletion).toContainText('restore an earlier version')
+  await expect(deletion.getByRole('button')).toHaveCount(0)
 })
 
 test('switches back to the earlier vault after importing another', async ({ browser }) => {
@@ -368,7 +378,7 @@ test('switches back to the earlier vault after importing another', async ({ brow
   await page.getByRole('button', { name: 'Settings' }).click()
   await page.getByLabel('Vault name').fill('  Personal  ')
   await page.getByRole('button', { name: 'Save name' }).click()
-  await expect(page.locator('.content > header')).toContainText('Personal')
+  await expect(page.locator('.vault-name')).toContainText('Personal')
   await page.getByRole('button', { name: 'Vault', exact: true }).click()
   await page.getByRole('button', { name: 'Lock vault' }).click()
   await expect(page.getByLabel('Vault on this device')).toHaveCount(0)
@@ -386,10 +396,23 @@ test('switches back to the earlier vault after importing another', async ({ brow
 
 test('keeps import, sync, and export reachable on a small screen', async ({ browser }) => {
   const page = await device(browser)
-  await page.setViewportSize({ width: 375, height: 700 })
   await createVault(page)
-  for (const name of ['Import passwords', 'Sync folder', 'Encrypted export', 'Lock vault']) await expect(page.getByRole('button', { name })).toBeInViewport({ ratio: 1 })
-  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(375)
+  await addLogin(page, 'Bank', 'first-password')
+  await page.setViewportSize({ width: 375, height: 700 })
+  for (const name of ['Sync folder', 'Lock vault']) await expect(page.getByRole('button', { name })).toBeInViewport({ ratio: 1 })
+  await expect(page.locator('.detail')).toBeVisible()
+  await page.getByRole('button', { name: 'All items' }).click()
+  await expect(page.locator('.record', { hasText: 'Bank' })).toBeVisible()
+  await expect(page.locator('.detail')).toHaveCount(0)
+  for (const tab of ['Settings', 'Generator', 'Health', 'History', 'Vault']) {
+    await page.getByRole('button', { name: tab, exact: true }).click()
+    expect(await page.evaluate(() => document.documentElement.scrollWidth), tab).toBeLessThanOrEqual(375)
+  }
+  await page.getByRole('button', { name: 'Settings' }).click()
+  for (const name of ['Import passwords', 'Export encrypted backup']) {
+    await page.getByRole('button', { name }).scrollIntoViewIfNeeded()
+    await expect(page.getByRole('button', { name })).toBeInViewport({ ratio: 1 })
+  }
 })
 
 test('keeps the current master password when an older backup is imported', async ({ browser }) => {
@@ -412,10 +435,10 @@ test('shows an error and keeps the editor open when saving or deleting fails', a
   const page = await device(browser)
   await createVault(page)
   await addLogin(page, 'Bank', 'first-password')
-  await page.locator('.record', { hasText: 'Bank' }).click()
+  await editItem(page, 'Bank')
   await page.getByLabel('Title').fill('Bank edited')
   await page.evaluate(() => { IDBObjectStore.prototype.put = () => { throw new DOMException('Storage is full.', 'QuotaExceededError') } })
-  for (const name of ['Save encrypted revision', 'Delete item']) {
+  for (const name of ['Save item', 'Delete item']) {
     await page.getByRole('button', { name }).click()
     await expect(page.locator('.editor .error')).toContainText('Storage is full')
     await expect(page.getByLabel('Title')).toHaveValue('Bank edited')
@@ -426,10 +449,10 @@ test('never stores an unreadable revision when locked during a save', async ({ b
   const page = await device(browser)
   await createVault(page)
   await addLogin(page, 'Bank', 'first-password')
-  await page.locator('.record', { hasText: 'Bank' }).click()
+  await editItem(page, 'Bank')
   await page.evaluate(() => {
     const button = (text: string) => [...document.querySelectorAll('button')].find((item) => item.textContent === text)!
-    button('Save encrypted revision').click(); button('Lock vault').click()
+    button('Save item').click(); button('Lock vault').click()
   })
   await unlock(page)
   await expect(page.locator('.record', { hasText: 'Bank' })).toBeVisible()
@@ -471,7 +494,7 @@ test('opens a generated password as a new login', async ({ browser }) => {
   await expect(page.getByRole('heading', { name: 'New login' })).toBeVisible()
   await expect(page.getByRole('button', { name: 'Delete item' })).toHaveCount(0)
   await page.getByLabel('Title').fill('Fresh account')
-  await page.getByRole('button', { name: 'Save encrypted revision' }).click()
+  await page.getByRole('button', { name: 'Save item' }).click()
   await expect(page.locator('.record')).toHaveText([/Fresh account/])
 })
 
@@ -570,9 +593,48 @@ test('finds reused and weak passwords and clears them once changed', async ({ br
   await expect(page.locator('.health')).not.toContainText('hunter2')
   for (const [button, password] of [[reused.getByRole('button').first(), 'Kp4&nX9!sQ2^bV7@'], [weak.getByRole('button').first(), 'Rz6%hJ3!wD8^cM5@']] as const) {
     await button.click()
-    await page.locator('.editor label').filter({ hasText: 'Password' }).locator('input[type=password]').fill(password)
-    await page.getByRole('button', { name: 'Save encrypted revision' }).click()
+    await page.locator('.editor').getByLabel('Password', { exact: true }).fill(password)
+    await page.getByRole('button', { name: 'Save item' }).click()
   }
   await expect(page.getByText('Every login has its own password.')).toBeVisible()
   await expect(page.getByText('No obviously weak passwords found.')).toBeVisible()
+})
+
+test('shows item details without editing and only links real web addresses', async ({ browser }) => {
+  const page = await device(browser)
+  await createVault(page)
+  await page.getByLabel('Choose provider export').setInputFiles({ name: 'export.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify({ items: [
+    { type: 1, name: 'Good', login: { username: 'sam', password: 'pa55-word-here', uris: [{ uri: 'https://good.test' }] } },
+    { type: 1, name: 'Odd', login: { username: 'sam', password: 'x', uris: [{ uri: 'javascript:alert(1)' }] } },
+  ] })) })
+  await page.getByRole('button', { name: 'Import 2 items' }).click()
+  const detail = page.locator('.detail')
+  await page.locator('.record', { hasText: 'Good' }).locator('.record-main').click()
+  await expect(page.locator('.editor')).toHaveCount(0)
+  await expect(detail).not.toContainText('pa55-word-here')
+  await detail.getByRole('button', { name: 'Show' }).click()
+  await expect(detail).toContainText('pa55-word-here')
+  await expect(detail.getByRole('link')).toHaveAttribute('href', 'https://good.test/')
+  await page.locator('.record', { hasText: 'Odd' }).locator('.record-main').click()
+  await expect(detail).toContainText('javascript:alert(1)')
+  await expect(detail.getByRole('link')).toHaveCount(0)
+})
+
+test('asks before Escape discards an edited item', async ({ browser }) => {
+  const context = await browser.newContext()
+  const page = await context.newPage()
+  await page.goto('/')
+  await createVault(page)
+  await addLogin(page, 'Bank', 'first-password')
+  await editItem(page, 'Bank')
+  await page.getByLabel('Title').fill('Bank edited')
+  let asked = 0
+  page.once('dialog', (dialog) => { asked += 1; void dialog.dismiss() })
+  await page.keyboard.press('Escape')
+  await expect(page.getByLabel('Title')).toHaveValue('Bank edited')
+  page.once('dialog', (dialog) => { asked += 1; void dialog.accept() })
+  await page.keyboard.press('Escape')
+  await expect(page.locator('.editor')).toHaveCount(0)
+  expect(asked).toBe(2)
+  await expect(page.locator('.record')).toHaveText([/^BBank/])
 })

@@ -11,10 +11,10 @@ export default defineConfig({
       registerType: 'autoUpdate',
       manifest: {
         name: 'Pocket Vault', short_name: 'Pocket Vault', description: 'A local-first encrypted personal vault.',
-        theme_color: '#111827', background_color: '#111827', display: 'standalone',
+        theme_color: '#0c4a3b', background_color: '#0c4a3b', display: 'standalone',
         icons: [{ src: 'vault.svg', sizes: 'any', type: 'image/svg+xml', purpose: 'any' }],
       },
-      workbox: { globPatterns: ['**/*.{js,css,html,svg,png,ico}'], navigateFallbackDenylist: [/^\/api\//] },
+      workbox: { globPatterns: ['**/*.{js,css,html,svg,png,ico,woff2}'], navigateFallbackDenylist: [/^\/api\//] },
     }),
   ],
 })

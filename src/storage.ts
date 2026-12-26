@@ -33,5 +33,6 @@ export async function deviceId() {
   return typeof found?.value === 'string' ? found.value : undefined
 }
 export async function saveDeviceId(value: string) { await db.meta.put({ key: 'device-id', value }) }
+export const nameKey = (vaultId: string) => `vault-name:${vaultId}`
 export async function getMeta<T>(key: string) { return (await db.meta.get(key))?.value as T | undefined }
 export async function setMeta<T>(key: string, value: T) { await db.meta.put({ key, value }) }

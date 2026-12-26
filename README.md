@@ -6,13 +6,17 @@ Pocket Vault is a personal-alpha, local-first password vault for Chromium deskto
 
 All data shown is made up.
 
-| Vault | Password health |
+![Vault with an item list and a login's details](docs/screenshots/vault.png)
+
+| Unlock | Dark mode |
 | --- | --- |
-| ![Vault with logins, a card and a note](docs/screenshots/vault.png) | ![Reused and weak passwords](docs/screenshots/health.png) |
-| **Edit a login** | **Generator** |
-| ![Editing a login with an authenticator code](docs/screenshots/edit-login.png) | ![Password generator](docs/screenshots/generator.png) |
-| **Settings** | **Small screen** |
-| ![Vault settings](docs/screenshots/settings.png) | <img src="docs/screenshots/mobile.png" alt="Password health on a phone" width="260"> |
+| ![Unlock screen shaped like a key tag](docs/screenshots/unlock.png) | ![Vault in dark mode](docs/screenshots/vault-dark.png) |
+| **Edit a login** | **Password generator** |
+| ![Editing a login](docs/screenshots/edit-login.png) | ![Password generator](docs/screenshots/generator.png) |
+| **Password health** | **Settings** |
+| ![Reused and weak passwords](docs/screenshots/health.png) | ![Settings](docs/screenshots/settings.png) |
+
+<img src="docs/screenshots/mobile.png" alt="Item list on a phone" width="260"> <img src="docs/screenshots/mobile-detail.png" alt="Login details on a phone" width="260">
 
 Password health looks for reused passwords and applies a few simple rules for weak ones. It runs on your device and does not check for leaked passwords.
 
@@ -42,6 +46,8 @@ npm run e2e                              # end-to-end tests against a production
 
 The end-to-end tests cover create/unlock, edit/delete/restore, export/import, auto-lock, a two-device sync conflict, and repair of a damaged sync folder. They stand in for the native folder picker with a private in-browser folder and copy files between two browser profiles to play the part of the cloud drive. To use an installed Chromium instead of Playwright's, set `PW_CHROMIUM=/path/to/chromium`.
 
+To refresh the screenshots, run `npm run dev` and then `npm run screenshots` in a second terminal.
+
 CI (`.github/workflows/ci.yml`) runs lint, unit tests, the production build and the end-to-end tests on every push and pull request.
 
 ## How data is protected
@@ -56,7 +62,7 @@ CI (`.github/workflows/ci.yml`) runs lint, unit tests, the production build and 
 
 Click **Sync folder** in a Chromium desktop browser and select a folder managed by your own cloud-drive client. The folder is remembered on this device after the first successful sync; the browser may ask you to allow access again, and Settings lets you choose another one. Pocket Vault writes a small header plus opaque `.pvr` encrypted revision files to that folder. The drive provider sees only ciphertext.
 
-Use **Encrypted export** / import for backups or browsers without folder access. The app reminds you when the vault has changed and the last export from this device is more than 14 days old. Never edit repository files manually.
+Use **Export encrypted backup** in Settings, and import on the unlock screen, for backups or browsers without folder access. The app reminds you when the vault has changed and the last export from this device is more than 14 days old. Never edit repository files manually.
 
 ### Conflicts and damaged folders
 
